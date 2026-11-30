@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
@@ -618,21 +619,21 @@ def _build_groups(features: list[ImageFeature], matches: list[ImageMatch]) -> li
         root = find(str(feature.path))
         grouped_images.setdefault(root, []).append(feature)
 
+    grouped_matches: dict[str, list[ImageMatch]] = defaultdict(list)
+    for match in matches:
+        # All unions are complete, so either endpoint identifies the final group.
+        root = find(str(match.first.path))
+        grouped_matches[root].append(match)
+
     groups: list[DuplicateGroup] = []
-    for images in grouped_images.values():
+    for root, images in grouped_images.items():
         if len(images) < 2:
             continue
-        paths = {str(image.path) for image in images}
-        group_matches = [
-            match
-            for match in matches
-            if str(match.first.path) in paths and str(match.second.path) in paths
-        ]
         recommended, reasons = _recommend(images)
         groups.append(
             DuplicateGroup(
                 images=sorted(images, key=lambda item: item.quality_score, reverse=True),
-                matches=group_matches,
+                matches=grouped_matches[root],
                 recommended=recommended,
                 recommendation_reasons=reasons,
             )

@@ -10,6 +10,10 @@ from PIL import Image, ImageDraw
 
 from photo_deduplicator.engine import (
     SENSITIVITIES,
+    DuplicateGroup,
+    ImageFeature,
+    ImageMatch,
+    _build_groups,
     compare_images,
     extract_features,
     scan_folder,
@@ -68,6 +72,47 @@ def make_video(path: Path, width: int = 320, height: int = 240) -> None:
 
 
 class EngineTests(unittest.TestCase):
+    def test_build_groups_preserves_order_after_transitive_merges(self) -> None:
+        def feature(name: str, quality: float = 90, size: int = 100) -> ImageFeature:
+            return ImageFeature(
+                path=Path(f"{name}.png"),
+                width=100,
+                height=100,
+                file_size=size,
+                image_format="PNG",
+                phash=0,
+                gray_thumb=np.empty(0),
+                color_hist=np.empty(0),
+                sharpness=1,
+                exposure_score=1,
+                compression_score=1,
+                has_exif=False,
+                quality_score=quality,
+            )
+
+        a1, a2 = feature("a1"), feature("a2", size=200)
+        a3, a4 = feature("a3", quality=75), feature("a4", size=200)
+        b1, b2 = feature("b1"), feature("b2")
+        c1, c2 = feature("c1"), feature("c2")
+        features = [b2, a3, c2, a1, a4, b1, c1, a2, feature("single")]
+
+        left = ImageMatch(a1, a2, 0.95, "近似重复", "")
+        right = ImageMatch(a3, a4, 0.93, "近似重复", "")
+        bridge = ImageMatch(a3, a2, 0.94, "近似重复", "")
+        pair_b = ImageMatch(b1, b2, 1.0, "完全相同", "")
+        pair_c = ImageMatch(c1, c2, 1.0, "完全相同", "")
+        groups = _build_groups(features, [pair_c, left, pair_b, right, bridge])
+
+        reasons = ["综合画质评分最高"]
+        self.assertEqual(
+            groups,
+            [
+                DuplicateGroup([a1, a4, a2, a3], [left, right, bridge], a4, reasons),
+                DuplicateGroup([b2, b1], [pair_b], b2, reasons),
+                DuplicateGroup([c2, c1], [pair_c], c2, reasons),
+            ],
+        )
+
     def test_folder_and_reference_modes_recommend_higher_quality(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
