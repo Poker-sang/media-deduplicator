@@ -14,8 +14,11 @@ interface Commands {
   dismiss_errors: { args: []; result: Success };
   get_preview: { args: [fileId: string]; result: string };
   open_file: { args: [fileId: string, folder: boolean]; result: Success };
-  recycle: { args: [fileIds: string[]]; result: { message: string } };
+  merge_to_base: { args: [settings: Settings]; result: { message: string; tone: 'success' | 'warning' | 'error' } };
+  recycle: { args: [fileIds: string[]]; result: { message: string; tone: 'success' | 'warning' | 'error' } };
   window_action: { args: [action: WindowAction]; result: Success };
+  snap_hover: { args: [active: boolean]; result: Success };
+  resize_edge: { args: [edge: number]; result: Success };
   drag_window: { args: []; result: Success };
   resize_window: { args: [width: number, height: number]; result: Success };
 }

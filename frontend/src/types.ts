@@ -48,6 +48,8 @@ export interface DuplicateGroup {
 }
 
 export interface ScanState {
+  merge_settings: Settings | null;
+  folder_counts: { label: string; path: string; count: number }[];
   scanning: boolean;
   cancelling: boolean;
   stage: string;

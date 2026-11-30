@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import * as Dialog from '@radix-ui/react-dialog';
-import { Layers2, Images, Film, Folder, FolderOpen, FileImage, ChevronRight, Check, Square, Minus, X, ShieldCheck, ScanLine, CircleCheck, SlidersHorizontal, Trash2, CheckCheck, RotateCcw, ExternalLink, Image as ImageIcon, AlertCircle, LoaderCircle, Search, Info } from 'lucide-react';
+import { Layers2, Images, Film, Folder, FolderOpen, FolderInput, FileImage, ChevronDown, ChevronUp, ChevronRight, Check, Square, Minus, X, ShieldCheck, ScanLine, CircleCheck, SlidersHorizontal, Trash2, CheckCheck, RotateCcw, ExternalLink, Image as ImageIcon, AlertTriangle, CircleX, LoaderCircle, Search, Info } from 'lucide-react';
 import { api } from './bridge';
 import type { DialogKind, DuplicateGroup, MediaFile, MediaTab, PathField, PathKey, PathKind, ScanMode, ScanState, Settings, WindowAction } from './types';
 import './style.css';
@@ -16,7 +16,7 @@ const defaults: Settings = {
   video_second_folder: '', video_compare_recursive: true, video_compare_sensitivity: '平衡',
   media_tab: 0, photo_mode: 0, video_mode: 0,
 };
-const emptyState: ScanState = { scanning: false, cancelling: false, stage: '准备就绪', detail: '选择路径，然后开始扫描', progress: 0, groups: [], errors: [], scanned: 0, compared: 0, elapsed: 0, revision: 0 };
+const emptyState: ScanState = { scanning: false, cancelling: false, stage: '准备就绪', detail: '选择路径，然后开始扫描', progress: 0, groups: [], errors: [], scanned: 0, compared: 0, elapsed: 0, revision: 0, merge_settings: null, folder_counts: [] };
 const fmt = (n = 0) => { if (!n) return '0 B'; const u = ['B','KB','MB','GB','TB']; const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), 4); return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${u[i]}`; };
 const photoPrefixes = ['folder','reference','compare'] as const;
 const videoPrefixes = ['video_folder','video_reference','video_compare'] as const;
@@ -32,9 +32,10 @@ function App() {
   const [fileId, setFileId] = useState<string | null>(null);
   const [marks, setMarks] = useState(new Set<string>());
   const [query, setQuery] = useState('');
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState<{ message: string; tone: 'success' | 'error' | 'warning' } | null>(null);
   const [dialog, setDialog] = useState<DialogKind>(null);
   const [busy, setBusy] = useState(false);
+  const [setupCollapsed, setSetupCollapsed] = useState(false);
   const [about, setAbout] = useState(false);
   const revision = useRef(-1);
   const saved = useRef('');
@@ -50,7 +51,7 @@ function App() {
   const markedSize = markedFiles.reduce((n, f) => n + f.size, 0);
   const visibleGroups = state.groups.filter(g => !query || g.files.some(f => f.name.toLowerCase().includes(query.toLowerCase())));
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) => setSettings(s => ({ ...s, [key]: value }));
-  const fail = (e: unknown) => setNotice(e instanceof Error ? e.message : String(e));
+  const fail = (e: unknown) => setNotice({ message: e instanceof Error ? e.message : String(e), tone: 'error' });
 
   useEffect(() => {
     let disposed = false;
@@ -99,8 +100,9 @@ function App() {
 
   const changeMedia = (value: MediaTab) => {
     if (state.scanning || value === settings.media_tab) return;
+    setSetupCollapsed(false);
     update('media_tab', value);
-    api('clear_results').catch(fail); setNotice(''); setQuery('');
+    api('clear_results').catch(fail); setNotice(null); setQuery('');
   };
   const toggleMark = (id: string) => setMarks(m => { const copy = new Set(m); copy.has(id) ? copy.delete(id) : copy.add(id); return copy; });
   const recommend = (groups: DuplicateGroup[]) => {
@@ -111,15 +113,22 @@ function App() {
     });
   };
   const start = async () => {
-    setNotice('');
-    try { await saveQueue.current; await api('start_scan', settings); } catch (e) { fail(e); }
+    setNotice(null);
+    try { await saveQueue.current; await api('start_scan', settings); setSetupCollapsed(true); } catch (e) { fail(e); }
   };
   const browse = async (key: PathKey, kind: PathKind) => {
     try { const path = await api('choose_path', kind, settings[key]); if (path) update(key, path); } catch (e) { fail(e); }
   };
   const recycle = async () => {
     setBusy(true);
-    try { const result = await api('recycle', markedFiles.map(f => f.id)); setDialog(null); setNotice(result.message); } catch (e) { fail(e); setDialog(null); }
+    try { const result = await api('recycle', markedFiles.map(f => f.id)); setDialog(null); setNotice({ message: result.message, tone: result.tone }); } catch (e) { fail(e); setDialog(null); }
+    finally { setBusy(false); }
+  };
+  const canMerge = ready && mode !== 0 && !busy && !state.scanning && !state.groups.length && state.merge_settings !== null && JSON.stringify(state.merge_settings, Object.keys(settings).sort()) === JSON.stringify(settings, Object.keys(settings).sort());
+  const merge = async () => {
+    setBusy(true);
+    try { const result = await api('merge_to_base', settings); setSetupCollapsed(false); setNotice({ message: result.message, tone: result.tone }); }
+    catch (e) { fail(e); }
     finally { setBusy(false); }
   };
   const openFile = (file: MediaFile | undefined, folder = false) => {
@@ -150,57 +159,39 @@ function App() {
     handle.addEventListener('pointercancel', end);
     handle.addEventListener('lostpointercapture', end);
   };
-  const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    const startX = event.screenX, startY = event.screenY, width = window.innerWidth, height = window.innerHeight;
-    const handle = event.currentTarget;
-    handle.setPointerCapture(event.pointerId);
-    let latest: [number, number] = [width, height];
-    let pending = false, stopped = false;
-    const send = async () => {
-      if (pending) return;
-      pending = true;
-      const size = latest;
-      try { await api('resize_window', ...size); } catch (e) { fail(e); }
-      pending = false;
-      if (!stopped && size !== latest) send();
-    };
-    const move = (e: PointerEvent) => { latest = [Math.max(1000, width + e.screenX - startX), Math.max(680, height + e.screenY - startY)]; send(); };
-    const end = () => { stopped = true; handle.removeEventListener('pointermove', move); handle.removeEventListener('pointerup', end); handle.removeEventListener('pointercancel', end); };
-    handle.addEventListener('pointermove', move);
-    handle.addEventListener('pointerup', end);
-    handle.addEventListener('pointercancel', end);
-  };
-
+  const feedback = notice || (state.errors.length ? { message: `有 ${state.errors.length} 项处理异常，请查看详情`, tone: state.stage === '扫描完成' ? 'warning' : 'error' } : null);
   let paths: PathField[];
   if (photo) paths = mode === 0 ? [['基准文件夹','photo_base_folder','folder']] : mode === 1 ? [['基准文件夹','photo_base_folder','folder'],['基准图片','reference_path','image']] : [['基准文件夹','photo_base_folder','folder'],['对比文件夹','compare_second_folder','folder']];
   else paths = mode === 0 ? [['基准文件夹','video_base_folder','folder']] : mode === 1 ? [['基准文件夹','video_base_folder','folder'],['基准视频','video_reference_path','video']] : [['基准文件夹','video_base_folder','folder'],['对比文件夹','video_second_folder','folder']];
 
   return <div className="app-shell">
+
+
     <header className="titlebar">
-      <div className="brand" onPointerDown={startDrag} onDoubleClick={() => windowAction('maximize')}><div className="app-icon"><Layers2 size={17}/></div><span>本地媒体去重</span><span className="version">1.0</span></div>
+      <div className="brand" onPointerDown={startDrag} onDoubleClick={() => windowAction('maximize')}><div className="app-icon"><Layers2 size={17}/></div><span>本地媒体去重</span><span className="version">1.1.0</span></div>
       <div className="drag-space" onPointerDown={startDrag} onDoubleClick={() => windowAction('maximize')}/>
       <div className="window-controls">
         <button aria-label="最小化" onClick={() => windowAction('minimize')}><Minus size={15}/></button>
-        <button aria-label="最大化或还原" onClick={() => windowAction('maximize')}><Square size={12}/></button>
+        <button onPointerEnter={() => api('snap_hover', true).catch(fail)} onPointerLeave={() => api('snap_hover', false).catch(fail)} aria-label="最大化或还原" onClick={() => windowAction('maximize')}><Square size={12}/></button>
         <button aria-label="关闭" className="window-close" onClick={() => state.scanning ? setDialog('close') : windowAction('close')}><X size={17}/></button>
       </div>
     </header>
 
     <main>
-      <section className="setup">
+      <section className={`setup ${setupCollapsed ? 'collapsed' : ''}`}>
         <div className="setup-top">
           <div className="media-switch" role="tablist" aria-label="媒体类型">
             <button role="tab" aria-selected={photo} className={photo ? 'active' : ''} disabled={state.scanning} onClick={() => changeMedia(0)}><Images size={16}/>照片</button>
             <button role="tab" aria-selected={!photo} className={!photo ? 'active' : ''} disabled={state.scanning} onClick={() => changeMedia(1)}><Film size={16}/>视频</button>
           </div>
           <div className="mode-switch" role="tablist" aria-label="扫描模式">
-            {scanModes.map(i => <button role="tab" aria-selected={mode === i} key={i} disabled={state.scanning} className={mode === i ? 'active' : ''} onClick={() => update(photo ? 'photo_mode' : 'video_mode', i)}>{['文件夹内去重', photo ? '单图对比文件夹' : '单视频对比文件夹','文件夹对比文件夹'][i]}</button>)}
+            {scanModes.map(i => <button role="tab" aria-selected={mode === i} key={i} disabled={state.scanning} className={mode === i ? 'active' : ''} onClick={() => { update(photo ? 'photo_mode' : 'video_mode', i); setSetupCollapsed(false); }}>{['文件夹内去重', photo ? '单图对比文件夹' : '单视频对比文件夹','文件夹对比文件夹'][i]}</button>)}
           </div>
+          <button className="button setup-toggle" aria-expanded={!setupCollapsed} aria-controls="scan-options" onClick={() => setSetupCollapsed(value => !value)}>{setupCollapsed ? <ChevronDown size={15}/> : <ChevronUp size={15}/>}{setupCollapsed ? '展开选项' : '收起选项'}</button>
           <button className="icon-button info-button" title="使用帮助" aria-label="使用帮助" onClick={() => setAbout(true)}><Info size={17}/></button>
         </div>
 
+        <div id="scan-options" hidden={setupCollapsed}>
         <div className="path-fields">
           {paths.map(([label,key,kind]) => <div className="path-row" key={key}>
             <label htmlFor={key}>{label}</label>
@@ -217,6 +208,8 @@ function App() {
           <div className="sensitivity"><SlidersHorizontal size={13}/><span>{photo ? '匹配灵敏度' : '视频相似度'}</span><div className="small-segment" role="group" aria-label="灵敏度">{sensitivities.map(value => <button key={value} disabled={state.scanning} className={settings[`${prefix}_sensitivity`] === value ? 'active' : ''} onClick={() => update(`${prefix}_sensitivity`, value)}>{value}</button>)}</div></div>
         </div>
 
+        </div>
+
         <div className="scan-bar">
           <div className="scan-status"><span className={`status-dot ${state.scanning ? 'running' : state.stage === '扫描完成' ? 'complete' : ''}`}/><strong>{!ready ? '正在连接桌面服务…' : state.stage}</strong><span className="scan-detail" title={state.detail}>{state.detail}</span>{state.elapsed > 0 && <span className="elapsed">{state.elapsed.toFixed(1)} 秒</span>}</div>
           {state.scanning ? <button className="button cancel-button" disabled={state.cancelling} onClick={() => api('cancel_scan').catch(fail)}><Square size={13}/>{state.cancelling ? '正在停止…' : '停止扫描'}</button> : <button className="button primary-button" disabled={!ready || busy} onClick={start}><ScanLine size={16}/>开始扫描</button>}
@@ -224,7 +217,7 @@ function App() {
         </div>
       </section>
 
-      {(notice || state.errors.length > 0) && <div className="notice" role="status"><AlertCircle size={15}/><span>{notice || `有 ${state.errors.length} 个文件未能读取`}</span>{state.errors.length > 0 && <button onClick={() => setDialog('errors')}>查看详情</button>}<button className="icon-button" aria-label="关闭提示" onClick={() => { setNotice(''); api('dismiss_errors').catch(fail); }}><X size={14}/></button></div>}
+      {feedback && <div className={`notice notice-${feedback.tone}`} role={feedback.tone === 'error' ? 'alert' : 'status'}>{feedback.tone === 'success' ? <CircleCheck size={15}/> : feedback.tone === 'error' ? <CircleX size={15}/> : <AlertTriangle size={15}/>}<span>{feedback.message}</span>{state.errors.length > 0 && <button onClick={() => setDialog('errors')}>查看详情</button>}<button className="icon-button" aria-label="关闭提示" onClick={() => { setNotice(null); api('dismiss_errors').catch(fail); }}><X size={14}/></button></div>}
 
       <section className="workspace">
         <aside className="groups-panel">
@@ -242,6 +235,7 @@ function App() {
         </aside>
 
         <section className="review-panel">
+          {state.folder_counts.length > 0 && <div className="folder-counts" aria-label="扫描文件数量"><span>本次扫描</span>{state.folder_counts.map(item => <span key={item.label} title={item.path}><Folder size={13}/>{item.label}<strong>{item.count.toLocaleString()}</strong>个</span>)}</div>}
           <div className="review-heading"><div><h2>{group ? `第 ${group.index + 1} 组` : '文件审阅'}{group && <span className="subtle-badge">{group.kind}</span>}</h2><p title={group?.reasons.join('；')}>{group ? <><CircleCheck size={12}/>{group.reasons.join(' · ')}</> : '扫描完成后，选择分组并对比文件画质'}</p></div></div>
           {group ? <>
             <div className="file-table-scroll">
@@ -255,18 +249,18 @@ function App() {
             <div className="preview-grid"><Preview file={winner} recommended onOpen={() => openFile(winner)}/><Preview file={current} onOpen={() => openFile(current)}/></div>
           </> : <div className="review-empty"><div className={`empty-illustration ${state.scanning ? 'scanning' : ''}`}><div className="empty-card back"><ImageIcon size={32} strokeWidth={1.2}/></div><div className="empty-card front">{state.scanning ? <ScanLine size={38} strokeWidth={1.2}/> : <Images size={38} strokeWidth={1.2}/>}</div><span className="empty-spark"><Check size={15}/></span></div><h3>{state.scanning ? '正在寻找相似的文件' : state.stage === '扫描完成' ? '没有发现重复文件' : '让每一份珍藏，都刚刚好'}</h3><p>{state.scanning ? '结果会在扫描结束后显示，你可以随时停止' : '选择照片或视频，扫描后并排对比，轻松决定保留哪一份'}</p><div className="empty-steps"><span><Folder size={14}/>选择文件夹</span><ChevronRight size={12}/><span><ScanLine size={14}/>扫描重复</span><ChevronRight size={12}/><span><CheckCheck size={14}/>审阅清理</span></div></div>}
 
-          <footer className="action-bar"><div className="review-actions"><button className="button" disabled={!group || busy || state.scanning} title="保留本组推荐文件，勾选其余文件" onClick={() => group && recommend([group])}><CheckCheck size={15}/>本组建议</button><button className="button" disabled={!state.groups.length || busy || state.scanning} onClick={() => recommend(state.groups)}>全部建议</button><button className="icon-button" disabled={!marks.size || busy} title="清除勾选" aria-label="清除勾选" onClick={() => setMarks(new Set())}><RotateCcw size={15}/></button><span className="action-divider"/><button className="icon-button" disabled={!current || busy} title="打开所在文件夹" aria-label="打开所在文件夹" onClick={() => openFile(current, true)}><FolderOpen size={16}/></button></div><button className="button danger-button" disabled={!marks.size || busy || state.scanning} onClick={() => setDialog('recycle')}><Trash2 size={15}/>移入回收站{marks.size > 0 && <span className="delete-count">{marks.size}</span>}</button></footer>
+          <footer className="action-bar"><div className="review-actions"><button className="button" disabled={!group || busy || state.scanning} title="保留本组推荐文件，勾选其余文件" onClick={() => group && recommend([group])}><Check size={15}/>本组建议</button><button className="button" disabled={!state.groups.length || busy || state.scanning} onClick={() => recommend(state.groups)}><CheckCheck size={15}/>全部建议</button><button className="icon-button" disabled={!marks.size || busy} title="清除勾选" aria-label="清除勾选" onClick={() => setMarks(new Set())}><RotateCcw size={15}/></button><span className="action-divider"/><button className="icon-button" disabled={!current || busy} title="打开所在文件夹" aria-label="打开所在文件夹" onClick={() => openFile(current, true)}><FolderOpen size={16}/></button></div><div className="file-actions"><button className="button danger-button" disabled={!marks.size || busy || state.scanning} onClick={() => setDialog('recycle')}><Trash2 size={15}/>移入回收站{marks.size > 0 && <span className="delete-count">{marks.size}</span>}</button><button className="button" disabled={!canMerge} title="扫描确认无重复后，将基准文件或对比文件夹中的媒体移入基准文件夹" onClick={merge}><FolderInput size={15}/>合并到基准</button></div></footer>
         </section>
       </section>
     </main>
 
     <Dialog.Root open={!!dialog || about} onOpenChange={open => { if (!open && !busy) { setDialog(null); setAbout(false); } }}><Dialog.Portal><Dialog.Overlay className="dialog-overlay"/><Dialog.Content className="dialog-content" onEscapeKeyDown={e => busy && e.preventDefault()} onPointerDownOutside={e => busy && e.preventDefault()}>
-      <Dialog.Title>{about ? '使用帮助' : dialog === 'recycle' ? '将选中的文件移入回收站？' : dialog === 'close' ? '停止扫描并退出？' : '未读取的文件'}</Dialog.Title>
-      <Dialog.Description>{about ? '版本 1.0' : dialog === 'recycle' ? `已选 ${markedFiles.length} 个文件，共 ${fmt(markedSize)}。你可以从系统回收站恢复。` : dialog === 'close' ? '当前扫描将停止，路径和偏好设置会保存。' : '这些文件未参与比较，其余文件已正常处理。'}</Dialog.Description>
-      {about ? <div className="about-body"><p><ShieldCheck size={16}/>照片和视频仅在本机分析，无需上传</p><p><Images size={16}/>支持常见照片、HEIC / HEIF、AVIF 与视频格式</p><p><Folder size={16}/>照片和视频各有一个基准文件夹，三个模式共用</p><p><CircleCheck size={16}/>推荐综合考虑分辨率、清晰度和压缩质量</p><p><CheckCheck size={16}/>点击清理列或按空格勾选，双击文件打开原图</p><p><Trash2 size={16}/>清理需要确认，文件可从系统回收站恢复</p></div> : dialog === 'recycle' ? <><div className="dialog-file-list">{markedFiles.slice(0,30).map(f => <div key={f.id}><FileImage size={14}/><span title={f.path}>{f.name}</span><small>{fmt(f.size)}</small></div>)}{markedFiles.length > 30 && <p>另有 {markedFiles.length - 30} 个文件</p>}</div>{state.groups.some(g => g.files.every(f => marks.has(f.id))) && <div className="warning-box"><AlertCircle size={16}/>至少有一个分组的所有文件都已被勾选，请确认无需保留。</div>}</> : dialog === 'errors' ? <div className="error-list">{state.errors.map((e,i) => <p key={i}>{e}</p>)}</div> : null}
+      <Dialog.Title>{about ? '使用帮助' : dialog === 'recycle' ? '将选中的文件移入回收站？' : dialog === 'close' ? '停止扫描并退出？' : '处理异常详情'}</Dialog.Title>
+      <Dialog.Description>{about ? '版本 1.1.0' : dialog === 'recycle' ? `已选 ${markedFiles.length} 个文件，共 ${fmt(markedSize)}。你可以从系统回收站恢复。` : dialog === 'close' ? '当前扫描将停止，路径和偏好设置会保存。' : '以下为扫描或文件处理过程中遇到的问题。'}</Dialog.Description>
+      {about ? <div className="about-body"><p><ShieldCheck size={16}/>照片和视频仅在本机分析，无需上传</p><p><Images size={16}/>支持常见照片、HEIC / HEIF、AVIF 与视频格式</p><p><Folder size={16}/>照片和视频各有一个基准文件夹，三个模式共用</p><p><CircleCheck size={16}/>推荐综合考虑分辨率、清晰度和压缩质量</p><p><CheckCheck size={16}/>点击清理列或按空格勾选，双击文件打开原图</p><p><Trash2 size={16}/>清理需要确认，文件可从系统回收站恢复</p></div> : dialog === 'recycle' ? <><div className="dialog-file-list">{markedFiles.slice(0,30).map(f => <div key={f.id}><FileImage size={14}/><span title={f.path}>{f.name}</span><small>{fmt(f.size)}</small></div>)}{markedFiles.length > 30 && <p>另有 {markedFiles.length - 30} 个文件</p>}</div>{state.groups.some(g => g.files.every(f => marks.has(f.id))) && <div className="warning-box"><AlertTriangle size={16}/>至少有一个分组的所有文件都已被勾选，请确认无需保留。</div>}</> : dialog === 'errors' ? <div className="error-list">{state.errors.map((e,i) => <p key={i}>{e}</p>)}</div> : null}
       <div className="dialog-actions"><button className="button" disabled={busy} onClick={() => { setDialog(null); setAbout(false); }}>{about || dialog === 'errors' ? '知道了' : '取消'}</button>{dialog === 'recycle' && <button className="button danger-button" disabled={busy} onClick={recycle}>{busy ? <LoaderCircle className="spin" size={15}/> : <Trash2 size={15}/>}确认移入回收站</button>}{dialog === 'close' && <button className="button primary-button" onClick={() => windowAction('close')}>停止并退出</button>}</div>
     </Dialog.Content></Dialog.Portal></Dialog.Root>
-    <div className="resize-handle" onPointerDown={startResize}/>
+    {(['w','e','n','nw','ne','s','sw','se'] as const).map((edge, index) => <div key={edge} className={`window-edge edge-${edge}`} onPointerDown={e => { if (e.button === 0) { e.preventDefault(); api('resize_edge', index + 1).catch(fail); } }}/>) }
     </div>;
 }
 
@@ -284,7 +278,7 @@ function Preview({ file, recommended, onOpen }: PreviewProps) {
     if (file) api('get_preview', file.id).then(data => { if (!disposed) setImage(data); }).catch(() => { if (!disposed) setError(true); });
     return () => { disposed = true; };
   }, [file?.id]);
-  return <div className="preview-panel"><div className="preview-heading"><span className={recommended ? 'keep-title' : ''}>{recommended ? <CircleCheck size={13}/> : <ImageIcon size={13}/>} {recommended ? '建议保留' : '当前文件'}</span><button className="icon-button" title="打开原文件" aria-label={`打开${recommended ? '建议保留' : '当前'}文件`} onClick={onOpen}><ExternalLink size={13}/></button></div><div className="preview-canvas" onDoubleClick={onOpen}>{image ? <img src={image} draggable={false} alt={file?.name}/> : error ? <span className="preview-loading"><AlertCircle size={22}/>无法预览，请双击打开原文件</span> : <LoaderCircle className="spin" size={20}/>}</div><div className="preview-meta" title={file?.path}><strong>{file?.name}</strong><span>{file?.dimensions}<span>·</span>{fmt(file?.size)}{file?.stats && <><span>·</span>{file.stats}</>}</span></div></div>;
+  return <div className="preview-panel"><div className="preview-heading"><span className={recommended ? 'keep-title' : ''}>{recommended ? <CircleCheck size={13}/> : <ImageIcon size={13}/>} {recommended ? '建议保留' : '当前文件'}</span><button className="icon-button" title="打开原文件" aria-label={`打开${recommended ? '建议保留' : '当前'}文件`} onClick={onOpen}><ExternalLink size={13}/></button></div><div className="preview-canvas" onDoubleClick={onOpen}>{image ? <img src={image} draggable={false} alt={file?.name}/> : error ? <span className="preview-loading"><CircleX size={22}/>无法预览，请双击打开原文件</span> : <LoaderCircle className="spin" size={20}/>}</div><div className="preview-meta" title={file?.path}><strong>{file?.name}</strong><span>{file?.dimensions}<span>·</span>{fmt(file?.size)}{file?.stats && <><span>·</span>{file.stats}</>}</span></div></div>;
 }
 
 const root = document.getElementById('root');

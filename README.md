@@ -1,6 +1,8 @@
 # 本地媒体去重
 
-Windows 图片与视频去重工具，当前版本 **1.0**。使用 React、TypeScript、Tailwind CSS 和 Radix UI 构建深色界面，通过 pywebview / WebView2 连接 Python 比较引擎。
+Windows 图片与视频去重工具，当前版本 **1.1.0**。使用 React、TypeScript、Tailwind CSS 和 Radix UI 构建深色界面，通过 pywebview / WebView2 连接 Python 比较引擎。
+
+可从 [GitHub Releases](https://github.com/Poker-sang/media-deduplicator/releases/latest) 下载 Windows x64 单文件程序。
 
 ## 功能
 
@@ -8,7 +10,11 @@ Windows 图片与视频去重工具，当前版本 **1.0**。使用 React、Type
 - 图片支持相似度匹配和可选的裁剪比较；视频通过多帧比较识别相似内容。
 - 照片和视频各保存一个基准文件夹，三个模式共享路径。
 - 展示重复分组、并排预览和建议保留的文件，支持手动勾选。
+- 扫描后分别展示基准和对比来源的媒体数量（按当前媒体类型及子文件夹选项统计）；路径和选项支持手动折叠，开始扫描时自动收起。
 - 确认清理后将文件移入系统回收站。
+- 合并结束后自动展开选项；成功、错误、警告提示分别采用绿色勾选、红色叉号、黄色警告图标。
+- 保留网页内嵌标题栏，原生窗口样式、八方向缩放、Snap 和 Windows 11 圆角统一隔离在 `photo_deduplicator/native_frame.py`，不使用原生绘制替换网页外观。
+- 单图、单视频或文件夹对比扫描确认无重复且无读取错误后，可点击“合并到基准”，将所选基准文件或对比文件夹中当前类型的媒体移入基准文件夹；遵循子文件夹选项、保留目录结构，同名文件自动改名。清理完全部重复项后可直接合并，无需重扫；清理失败的重复项继续显示，扫描后文件被外部修改或存在未读取文件时仍需重新确认。
 - 使用 `settings.yml` 保存路径和选项，所有媒体均在本机处理。
 
 ## 运行源码
@@ -47,7 +53,7 @@ frontend/type-tests/           TypeScript 接口约束检查
 photo_deduplicator/engine.py    图片和视频比较引擎
 photo_deduplicator/desktop.py   扫描、预览及桌面桥接
 photo_deduplicator/settings.py  YAML 设置
-photo_deduplicator/windowing.py Windows 窗口拖动
+photo_deduplicator/native_frame.py Windows 原生窗口交互
 tests/                        自动化测试
 ```
 
