@@ -168,7 +168,7 @@ function App() {
 
 
     <header className="titlebar">
-      <div className="brand" onPointerDown={startDrag} onDoubleClick={() => windowAction('maximize')}><div className="app-icon"><Layers2 size={17}/></div><span>本地媒体去重</span><span className="version">1.1.0</span></div>
+      <div className="brand" onPointerDown={startDrag} onDoubleClick={() => windowAction('maximize')}><div className="app-icon"><Layers2 size={17}/></div><span>本地媒体去重</span><span className="version">1.1.1</span></div>
       <div className="drag-space" onPointerDown={startDrag} onDoubleClick={() => windowAction('maximize')}/>
       <div className="window-controls">
         <button aria-label="最小化" onClick={() => windowAction('minimize')}><Minus size={15}/></button>
@@ -256,7 +256,7 @@ function App() {
 
     <Dialog.Root open={!!dialog || about} onOpenChange={open => { if (!open && !busy) { setDialog(null); setAbout(false); } }}><Dialog.Portal><Dialog.Overlay className="dialog-overlay"/><Dialog.Content className="dialog-content" onEscapeKeyDown={e => busy && e.preventDefault()} onPointerDownOutside={e => busy && e.preventDefault()}>
       <Dialog.Title>{about ? '使用帮助' : dialog === 'recycle' ? '将选中的文件移入回收站？' : dialog === 'close' ? '停止扫描并退出？' : '处理异常详情'}</Dialog.Title>
-      <Dialog.Description>{about ? '版本 1.1.0' : dialog === 'recycle' ? `已选 ${markedFiles.length} 个文件，共 ${fmt(markedSize)}。你可以从系统回收站恢复。` : dialog === 'close' ? '当前扫描将停止，路径和偏好设置会保存。' : '以下为扫描或文件处理过程中遇到的问题。'}</Dialog.Description>
+      <Dialog.Description>{about ? '版本 1.1.1' : dialog === 'recycle' ? `已选 ${markedFiles.length} 个文件，共 ${fmt(markedSize)}。你可以从系统回收站恢复。` : dialog === 'close' ? '当前扫描将停止，路径和偏好设置会保存。' : '以下为扫描或文件处理过程中遇到的问题。'}</Dialog.Description>
       {about ? <div className="about-body"><p><ShieldCheck size={16}/>照片和视频仅在本机分析，无需上传</p><p><Images size={16}/>支持常见照片、HEIC / HEIF、AVIF 与视频格式</p><p><Folder size={16}/>照片和视频各有一个基准文件夹，三个模式共用</p><p><CircleCheck size={16}/>推荐综合考虑分辨率、清晰度和压缩质量</p><p><CheckCheck size={16}/>点击清理列或按空格勾选，双击文件打开原图</p><p><Trash2 size={16}/>清理需要确认，文件可从系统回收站恢复</p></div> : dialog === 'recycle' ? <><div className="dialog-file-list">{markedFiles.slice(0,30).map(f => <div key={f.id}><FileImage size={14}/><span title={f.path}>{f.name}</span><small>{fmt(f.size)}</small></div>)}{markedFiles.length > 30 && <p>另有 {markedFiles.length - 30} 个文件</p>}</div>{state.groups.some(g => g.files.every(f => marks.has(f.id))) && <div className="warning-box"><AlertTriangle size={16}/>至少有一个分组的所有文件都已被勾选，请确认无需保留。</div>}</> : dialog === 'errors' ? <div className="error-list">{state.errors.map((e,i) => <p key={i}>{e}</p>)}</div> : null}
       <div className="dialog-actions"><button className="button" disabled={busy} onClick={() => { setDialog(null); setAbout(false); }}>{about || dialog === 'errors' ? '知道了' : '取消'}</button>{dialog === 'recycle' && <button className="button danger-button" disabled={busy} onClick={recycle}>{busy ? <LoaderCircle className="spin" size={15}/> : <Trash2 size={15}/>}确认移入回收站</button>}{dialog === 'close' && <button className="button primary-button" onClick={() => windowAction('close')}>停止并退出</button>}</div>
     </Dialog.Content></Dialog.Portal></Dialog.Root>

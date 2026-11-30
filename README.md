@@ -1,6 +1,6 @@
 # 本地媒体去重
 
-Windows 图片与视频去重工具，当前版本 **1.1.0**。使用 React、TypeScript、Tailwind CSS 和 Radix UI 构建深色界面，通过 pywebview / WebView2 连接 Python 比较引擎。
+Windows 图片与视频去重工具，当前版本 **1.1.1**。使用 React、TypeScript、Tailwind CSS 和 Radix UI 构建深色界面，通过 pywebview / WebView2 连接 Python 比较引擎。
 
 可从 [GitHub Releases](https://github.com/Poker-sang/media-deduplicator/releases/latest) 下载 Windows x64 单文件程序。
 
