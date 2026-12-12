@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Layers2, Images, Film, Folder, FolderOpen, FolderInput, FileImage, ChevronDown, ChevronUp, ChevronRight, Check, Square, Minus, X, ShieldCheck, ScanLine, CircleCheck, SlidersHorizontal, Trash2, CheckCheck, RotateCcw, ExternalLink, Image as ImageIcon, AlertTriangle, CircleX, LoaderCircle, Search, Info } from 'lucide-react';
 import { api } from './bridge';
-import type { DialogKind, DuplicateGroup, MediaFile, MediaTab, PathField, PathKey, PathKind, ScanMode, ScanState, Settings, WindowAction } from './types';
+import type { DialogKind, DuplicateGroup, MediaFile, PathField, PathKey, PathKind, ScanMode, ScanState, Settings, StateUpdate, WindowAction } from './types';
 import './style.css';
 
 const defaults: Settings = {
@@ -23,6 +23,7 @@ const videoPrefixes = ['video_folder','video_reference','video_compare'] as cons
 const scanModes = [0, 1, 2] as const;
 const sensitivities = ['严格','平衡','宽松'] as const;
 const keyFor = (photo: boolean, mode: ScanMode) => (photo ? photoPrefixes : videoPrefixes)[mode];
+const settingKeys = Object.keys(defaults) as (keyof Settings)[];
 
 function App() {
   const [settings, setSettings] = useState(defaults);
@@ -38,20 +39,31 @@ function App() {
   const [setupCollapsed, setSetupCollapsed] = useState(false);
   const [about, setAbout] = useState(false);
   const revision = useRef(-1);
-  const saved = useRef('');
+  const saved = useRef(defaults);
   const saveQueue = useRef(Promise.resolve());
+  const locked = !ready || busy || state.scanning;
   const photo = settings.media_tab === 0;
   const mode = photo ? settings.photo_mode : settings.video_mode;
   const prefix = keyFor(photo, mode);
   const group = state.groups.find(g => g.id === groupId) || state.groups[0];
   const current = group?.files.find(f => f.id === fileId) || group?.files.find(f => !f.recommended) || group?.files[0];
   const winner = group?.files.find(f => f.recommended);
-  const allFiles = [...new Map(state.groups.flatMap(g => g.files).map(f => [f.id, f])).values()];
+  const allFiles = state.groups.flatMap(g => g.files);
   const markedFiles = allFiles.filter(f => marks.has(f.id));
   const markedSize = markedFiles.reduce((n, f) => n + f.size, 0);
   const visibleGroups = state.groups.filter(g => !query || g.files.some(f => f.name.toLowerCase().includes(query.toLowerCase())));
-  const update = <K extends keyof Settings>(key: K, value: Settings[K]) => setSettings(s => ({ ...s, [key]: value }));
   const fail = (e: unknown) => setNotice({ message: e instanceof Error ? e.message : String(e), tone: 'error' });
+  const update = <K extends keyof Settings>(key: K, value: Settings[K]) => {
+    if (locked || settings[key] === value) return;
+    setSettings(s => ({ ...s, [key]: value }));
+    setNotice(null);
+    if (state.folder_counts.length || state.groups.length || state.errors.length) {
+      setState(emptyState);
+      setMarks(new Set());
+      setQuery('');
+      saveQueue.current = saveQueue.current.then(async () => { await api('clear_results'); }).catch(fail);
+    }
+  };
 
   useEffect(() => {
     let disposed = false;
@@ -60,7 +72,7 @@ function App() {
         const data = await api('get_settings');
         if (disposed) return;
         const merged = { ...defaults, ...data };
-        saved.current = JSON.stringify(merged);
+        saved.current = merged;
         setSettings(merged); setReady(true);
       } catch (e) { if (!disposed) fail(e); }
     };
@@ -71,38 +83,47 @@ function App() {
 
   useEffect(() => {
     if (!ready) return;
-    const data = JSON.stringify(settings);
-    if (data === saved.current) return;
+    if (settings === saved.current) return;
     // Persist immediately: closing the window after an edit cannot lose a debounced write.
-    saved.current = data;
-    saveQueue.current = saveQueue.current.catch(() => {}).then(async () => { await api('save_settings', settings); }).catch(fail);
+    saved.current = settings;
+    saveQueue.current = saveQueue.current.then(async () => { await api('save_settings', settings); }).catch(fail);
   }, [settings, ready]);
 
+  const applyState = (next: StateUpdate) => {
+    if (next.revision < revision.current) return;
+    if (next.groups) {
+      revision.current = next.revision;
+      setMarks(new Set());
+      setGroupId(next.groups[0]?.id ?? null);
+      setFileId(null);
+      setState({ ...next, groups: next.groups });
+    } else {
+      setState(s => ({ ...s, ...next }));
+    }
+  };
+
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || busy) return;
     let disposed = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       try {
-        const next = await api('get_state', revision.current);
+        await saveQueue.current;
         if (disposed) return;
-        if (next.groups) {
-          revision.current = next.revision;
-          setMarks(new Set()); setGroupId(next.groups[0]?.id ?? null); setFileId(null);
-          setState({ ...next, groups: next.groups });
-        } else setState(s => ({ ...s, ...next }));
+        const next = await api('get_state', revision.current);
+        if (!disposed) applyState(next);
       } catch (e) { if (!disposed) fail(e); }
       if (!disposed) timeout = setTimeout(poll, 300);
     };
     poll();
     return () => { disposed = true; clearTimeout(timeout); };
-  }, [ready]);
+  }, [ready, busy, settings]);
 
-  const changeMedia = (value: MediaTab) => {
-    if (state.scanning || value === settings.media_tab) return;
-    setSetupCollapsed(false);
-    update('media_tab', value);
-    api('clear_results').catch(fail); setNotice(null); setQuery('');
+  const runOperation = async (operation: () => Promise<void>) => {
+    setBusy(true);
+    try { await operation(); } catch (e) { fail(e); }
+    try { applyState(await api('get_state', revision.current)); } catch (e) { fail(e); }
+    finally { setDialog(null); setBusy(false); }
   };
   const toggleMark = (id: string) => setMarks(m => { const copy = new Set(m); copy.has(id) ? copy.delete(id) : copy.add(id); return copy; });
   const recommend = (groups: DuplicateGroup[]) => {
@@ -112,30 +133,36 @@ function App() {
       return copy;
     });
   };
-  const start = async () => {
+  const start = () => runOperation(async () => {
     setNotice(null);
-    try { await saveQueue.current; await api('start_scan', settings); setSetupCollapsed(true); } catch (e) { fail(e); }
-  };
+    await saveQueue.current;
+    await api('start_scan', settings);
+    setSetupCollapsed(true);
+    setQuery('');
+  });
   const browse = async (key: PathKey, kind: PathKind) => {
     try { const path = await api('choose_path', kind, settings[key]); if (path) update(key, path); } catch (e) { fail(e); }
   };
-  const recycle = async () => {
-    setBusy(true);
-    try { const result = await api('recycle', markedFiles.map(f => f.id)); setDialog(null); setNotice({ message: result.message, tone: result.tone }); } catch (e) { fail(e); setDialog(null); }
-    finally { setBusy(false); }
-  };
-  const canMerge = ready && mode !== 0 && !busy && !state.scanning && !state.groups.length && state.merge_settings !== null && JSON.stringify(state.merge_settings, Object.keys(settings).sort()) === JSON.stringify(settings, Object.keys(settings).sort());
-  const merge = async () => {
-    setBusy(true);
-    try { const result = await api('merge_to_base', settings); setSetupCollapsed(false); setNotice({ message: result.message, tone: result.tone }); }
-    catch (e) { fail(e); }
-    finally { setBusy(false); }
-  };
+  const recycle = () => runOperation(async () => {
+    setNotice(await api('recycle', markedFiles.map(f => f.id)));
+  });
+  const canMerge = !locked && mode !== 0 && !state.groups.length && state.merge_settings !== null
+    && settingKeys.every(key => state.merge_settings?.[key] === settings[key]);
+  const merge = () => runOperation(async () => {
+    setNotice(await api('merge_to_base', settings));
+    setSetupCollapsed(false);
+  });
   const openFile = (file: MediaFile | undefined, folder = false) => {
     if (file) api('open_file', file.id, folder).catch(fail);
   };
   const windowAction = async (op: WindowAction) => {
-    try { if (op === 'close') { await saveQueue.current; await api('save_settings', settings); } await api('window_action', op); } catch (e) { fail(e); }
+    try {
+      if (op === 'close' && ready) {
+        await saveQueue.current;
+        await api('save_settings', settings);
+      }
+      await api('window_action', op);
+    } catch (e) { fail(e); }
   };
   const startDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -160,20 +187,18 @@ function App() {
     handle.addEventListener('lostpointercapture', end);
   };
   const feedback = notice || (state.errors.length ? { message: `有 ${state.errors.length} 项处理异常，请查看详情`, tone: state.stage === '扫描完成' ? 'warning' : 'error' } : null);
-  let paths: PathField[];
-  if (photo) paths = mode === 0 ? [['基准文件夹','photo_base_folder','folder']] : mode === 1 ? [['基准文件夹','photo_base_folder','folder'],['基准图片','reference_path','image']] : [['基准文件夹','photo_base_folder','folder'],['对比文件夹','compare_second_folder','folder']];
-  else paths = mode === 0 ? [['基准文件夹','video_base_folder','folder']] : mode === 1 ? [['基准文件夹','video_base_folder','folder'],['基准视频','video_reference_path','video']] : [['基准文件夹','video_base_folder','folder'],['对比文件夹','video_second_folder','folder']];
+  const paths: PathField[] = [['基准文件夹', photo ? 'photo_base_folder' : 'video_base_folder', 'folder']];
+  if (mode === 1) paths.push(photo ? ['基准图片', 'reference_path', 'image'] : ['基准视频', 'video_reference_path', 'video']);
+  if (mode === 2) paths.push(['对比文件夹', photo ? 'compare_second_folder' : 'video_second_folder', 'folder']);
 
   return <div className="app-shell">
-
-
     <header className="titlebar">
       <div className="brand" onPointerDown={startDrag} onDoubleClick={() => windowAction('maximize')}><div className="app-icon"><Layers2 size={17}/></div><span>本地媒体去重</span><span className="version">1.1.1</span></div>
       <div className="drag-space" onPointerDown={startDrag} onDoubleClick={() => windowAction('maximize')}/>
       <div className="window-controls">
         <button aria-label="最小化" onClick={() => windowAction('minimize')}><Minus size={15}/></button>
         <button onPointerEnter={() => api('snap_hover', true).catch(fail)} onPointerLeave={() => api('snap_hover', false).catch(fail)} aria-label="最大化或还原" onClick={() => windowAction('maximize')}><Square size={12}/></button>
-        <button aria-label="关闭" className="window-close" onClick={() => state.scanning ? setDialog('close') : windowAction('close')}><X size={17}/></button>
+        <button aria-label="关闭" className="window-close" disabled={busy} onClick={() => state.scanning ? setDialog('close') : windowAction('close')}><X size={17}/></button>
       </div>
     </header>
 
@@ -181,11 +206,11 @@ function App() {
       <section className={`setup ${setupCollapsed ? 'collapsed' : ''}`}>
         <div className="setup-top">
           <div className="media-switch" role="tablist" aria-label="媒体类型">
-            <button role="tab" aria-selected={photo} className={photo ? 'active' : ''} disabled={state.scanning} onClick={() => changeMedia(0)}><Images size={16}/>照片</button>
-            <button role="tab" aria-selected={!photo} className={!photo ? 'active' : ''} disabled={state.scanning} onClick={() => changeMedia(1)}><Film size={16}/>视频</button>
+            <button role="tab" aria-selected={photo} className={photo ? 'active' : ''} disabled={locked} onClick={() => { update('media_tab', 0); setSetupCollapsed(false); }}><Images size={16}/>照片</button>
+            <button role="tab" aria-selected={!photo} className={!photo ? 'active' : ''} disabled={locked} onClick={() => { update('media_tab', 1); setSetupCollapsed(false); }}><Film size={16}/>视频</button>
           </div>
           <div className="mode-switch" role="tablist" aria-label="扫描模式">
-            {scanModes.map(i => <button role="tab" aria-selected={mode === i} key={i} disabled={state.scanning} className={mode === i ? 'active' : ''} onClick={() => { update(photo ? 'photo_mode' : 'video_mode', i); setSetupCollapsed(false); }}>{['文件夹内去重', photo ? '单图对比文件夹' : '单视频对比文件夹','文件夹对比文件夹'][i]}</button>)}
+            {scanModes.map(i => <button role="tab" aria-selected={mode === i} key={i} disabled={locked} className={mode === i ? 'active' : ''} onClick={() => { update(photo ? 'photo_mode' : 'video_mode', i); setSetupCollapsed(false); }}>{['文件夹内去重', photo ? '单图对比文件夹' : '单视频对比文件夹','文件夹对比文件夹'][i]}</button>)}
           </div>
           <button className="button setup-toggle" aria-expanded={!setupCollapsed} aria-controls="scan-options" onClick={() => setSetupCollapsed(value => !value)}>{setupCollapsed ? <ChevronDown size={15}/> : <ChevronUp size={15}/>}{setupCollapsed ? '展开选项' : '收起选项'}</button>
           <button className="icon-button info-button" title="使用帮助" aria-label="使用帮助" onClick={() => setAbout(true)}><Info size={17}/></button>
@@ -195,24 +220,24 @@ function App() {
         <div className="path-fields">
           {paths.map(([label,key,kind]) => <div className="path-row" key={key}>
             <label htmlFor={key}>{label}</label>
-            <div className="path-input"><span>{kind === 'folder' ? <Folder size={16}/> : photo ? <FileImage size={16}/> : <Film size={16}/>}</span><input id={key} disabled={state.scanning} spellCheck={false} value={settings[key]} onChange={e => update(key, e.target.value)} placeholder={kind === 'folder' ? '输入或选择文件夹路径' : '输入或选择基准文件路径'}/></div>
-            <button className="button browse-button" disabled={state.scanning} onClick={() => browse(key, kind)}><FolderOpen size={15}/>浏览</button>
+            <div className="path-input"><span>{kind === 'folder' ? <Folder size={16}/> : photo ? <FileImage size={16}/> : <Film size={16}/>}</span><input id={key} disabled={locked} spellCheck={false} value={settings[key]} onChange={e => update(key, e.target.value)} placeholder={kind === 'folder' ? '输入或选择文件夹路径' : '输入或选择基准文件路径'}/></div>
+            <button className="button browse-button" disabled={locked} onClick={() => browse(key, kind)}><FolderOpen size={15}/>浏览</button>
           </div>)}
         </div>
 
         <div className="options-row">
           <div className="options-left">
-            <label className="checkbox-label"><input type="checkbox" disabled={state.scanning} checked={settings[`${prefix}_recursive`]} onChange={e => update(`${prefix}_recursive`, e.target.checked)}/><span className="check-box"><Check size={11}/></span>包含子文件夹</label>
-            {photo && <label className="checkbox-label" title="检测局部裁剪及构图变化，扫描耗时更长"><input type="checkbox" disabled={state.scanning} checked={settings[`${photoPrefixes[mode]}_crop`]} onChange={e => update(`${photoPrefixes[mode]}_crop`, e.target.checked)}/><span className="check-box"><Check size={11}/></span>裁剪比较<span className="subtle-badge">较慢</span></label>}
+            <label className="checkbox-label"><input type="checkbox" disabled={locked} checked={settings[`${prefix}_recursive`]} onChange={e => update(`${prefix}_recursive`, e.target.checked)}/><span className="check-box"><Check size={11}/></span>包含子文件夹</label>
+            {photo && <label className="checkbox-label" title="检测局部裁剪及构图变化，扫描耗时更长"><input type="checkbox" disabled={locked} checked={settings[`${photoPrefixes[mode]}_crop`]} onChange={e => update(`${photoPrefixes[mode]}_crop`, e.target.checked)}/><span className="check-box"><Check size={11}/></span>裁剪比较<span className="subtle-badge">较慢</span></label>}
           </div>
-          <div className="sensitivity"><SlidersHorizontal size={13}/><span>{photo ? '匹配灵敏度' : '视频相似度'}</span><div className="small-segment" role="group" aria-label="灵敏度">{sensitivities.map(value => <button key={value} disabled={state.scanning} className={settings[`${prefix}_sensitivity`] === value ? 'active' : ''} onClick={() => update(`${prefix}_sensitivity`, value)}>{value}</button>)}</div></div>
+          <div className="sensitivity"><SlidersHorizontal size={13}/><span>{photo ? '匹配灵敏度' : '视频相似度'}</span><div className="small-segment" role="group" aria-label="灵敏度">{sensitivities.map(value => <button key={value} disabled={locked} className={settings[`${prefix}_sensitivity`] === value ? 'active' : ''} onClick={() => update(`${prefix}_sensitivity`, value)}>{value}</button>)}</div></div>
         </div>
 
         </div>
 
         <div className="scan-bar">
           <div className="scan-status"><span className={`status-dot ${state.scanning ? 'running' : state.stage === '扫描完成' ? 'complete' : ''}`}/><strong>{!ready ? '正在连接桌面服务…' : state.stage}</strong><span className="scan-detail" title={state.detail}>{state.detail}</span>{state.elapsed > 0 && <span className="elapsed">{state.elapsed.toFixed(1)} 秒</span>}</div>
-          {state.scanning ? <button className="button cancel-button" disabled={state.cancelling} onClick={() => api('cancel_scan').catch(fail)}><Square size={13}/>{state.cancelling ? '正在停止…' : '停止扫描'}</button> : <button className="button primary-button" disabled={!ready || busy} onClick={start}><ScanLine size={16}/>开始扫描</button>}
+          {state.scanning ? <button className="button cancel-button" disabled={state.cancelling} onClick={() => api('cancel_scan').catch(fail)}><Square size={13}/>{state.cancelling ? '正在停止…' : '停止扫描'}</button> : <button className="button primary-button" disabled={locked} onClick={start}><ScanLine size={16}/>开始扫描</button>}
           <div className="progress-track"><div style={{ width: `${Math.max(0, Math.min(100, state.progress))}%` }}/></div>
         </div>
       </section>
@@ -249,7 +274,7 @@ function App() {
             <div className="preview-grid"><Preview file={winner} recommended onOpen={() => openFile(winner)}/><Preview file={current} onOpen={() => openFile(current)}/></div>
           </> : <div className="review-empty"><div className={`empty-illustration ${state.scanning ? 'scanning' : ''}`}><div className="empty-card back"><ImageIcon size={32} strokeWidth={1.2}/></div><div className="empty-card front">{state.scanning ? <ScanLine size={38} strokeWidth={1.2}/> : <Images size={38} strokeWidth={1.2}/>}</div><span className="empty-spark"><Check size={15}/></span></div><h3>{state.scanning ? '正在寻找相似的文件' : state.stage === '扫描完成' ? '没有发现重复文件' : '让每一份珍藏，都刚刚好'}</h3><p>{state.scanning ? '结果会在扫描结束后显示，你可以随时停止' : '选择照片或视频，扫描后并排对比，轻松决定保留哪一份'}</p><div className="empty-steps"><span><Folder size={14}/>选择文件夹</span><ChevronRight size={12}/><span><ScanLine size={14}/>扫描重复</span><ChevronRight size={12}/><span><CheckCheck size={14}/>审阅清理</span></div></div>}
 
-          <footer className="action-bar"><div className="review-actions"><button className="button" disabled={!group || busy || state.scanning} title="保留本组推荐文件，勾选其余文件" onClick={() => group && recommend([group])}><Check size={15}/>本组建议</button><button className="button" disabled={!state.groups.length || busy || state.scanning} onClick={() => recommend(state.groups)}><CheckCheck size={15}/>全部建议</button><button className="icon-button" disabled={!marks.size || busy} title="清除勾选" aria-label="清除勾选" onClick={() => setMarks(new Set())}><RotateCcw size={15}/></button><span className="action-divider"/><button className="icon-button" disabled={!current || busy} title="打开所在文件夹" aria-label="打开所在文件夹" onClick={() => openFile(current, true)}><FolderOpen size={16}/></button></div><div className="file-actions"><button className="button danger-button" disabled={!marks.size || busy || state.scanning} onClick={() => setDialog('recycle')}><Trash2 size={15}/>移入回收站{marks.size > 0 && <span className="delete-count">{marks.size}</span>}</button><button className="button" disabled={!canMerge} title="扫描确认无重复后，将基准文件或对比文件夹中的媒体移入基准文件夹" onClick={merge}><FolderInput size={15}/>合并到基准</button></div></footer>
+          <footer className="action-bar"><div className="review-actions"><button className="button" disabled={!group || locked} title="保留本组推荐文件，勾选其余文件" onClick={() => group && recommend([group])}><Check size={15}/>本组建议</button><button className="button" disabled={!state.groups.length || locked} onClick={() => recommend(state.groups)}><CheckCheck size={15}/>全部建议</button><button className="icon-button" disabled={!marks.size || busy} title="清除勾选" aria-label="清除勾选" onClick={() => setMarks(new Set())}><RotateCcw size={15}/></button><span className="action-divider"/><button className="icon-button" disabled={!current || busy} title="打开所在文件夹" aria-label="打开所在文件夹" onClick={() => openFile(current, true)}><FolderOpen size={16}/></button></div><div className="file-actions"><button className="button danger-button" disabled={!marks.size || locked} onClick={() => setDialog('recycle')}><Trash2 size={15}/>移入回收站{marks.size > 0 && <span className="delete-count">{marks.size}</span>}</button><button className="button" disabled={!canMerge} title="扫描确认无重复后，将基准文件或对比文件夹中的媒体移入基准文件夹" onClick={merge}><FolderInput size={15}/>合并到基准</button></div></footer>
         </section>
       </section>
     </main>

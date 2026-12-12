@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 
 import cv2
 import numpy as np
@@ -13,6 +14,7 @@ from photo_deduplicator.engine import (
     DuplicateGroup,
     ImageFeature,
     ImageMatch,
+    ScanCancelled,
     _build_groups,
     compare_images,
     extract_features,
@@ -72,6 +74,52 @@ def make_video(path: Path, width: int = 320, height: int = 240) -> None:
 
 
 class EngineTests(unittest.TestCase):
+    def test_cancel_before_listing_and_at_last_comparison(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            cancel = Event()
+            cancel.set()
+            for scan in (scan_folder, scan_video_folder):
+                with self.subTest(scan=scan.__name__), self.assertRaises(ScanCancelled):
+                    scan(folder, cancel=cancel)
+
+            cancel.clear()
+            image = Image.new("RGB", (32, 32), "blue")
+            image.save(folder / "a.png")
+            image.save(folder / "b.png")
+
+            def stop(stage, current, total, detail):
+                if stage == "两两比较" and current == total:
+                    cancel.set()
+
+            with self.assertRaises(ScanCancelled):
+                scan_folder(folder, progress=stop, cancel=cancel)
+
+    def test_hard_links_are_one_file_but_keep_both_folder_memberships(self) -> None:
+        for video in (False, True):
+            with self.subTest(video=video), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                other = root / "other"
+                other.mkdir()
+                original = root / ("a.mp4" if video else "a.png")
+                if video:
+                    make_video(original)
+                    folder, reference, cross = scan_video_folder, scan_video_reference, scan_video_folders
+                else:
+                    Image.new("RGB", (32, 32), "blue").save(original)
+                    folder, reference, cross = scan_folder, scan_reference, scan_folders
+                alias = other / original.name
+                alias.hardlink_to(original)
+                self.assertEqual(folder(root).groups, [])
+                self.assertEqual(reference(original, other).compared_count, 0)
+                self.assertEqual(cross(root, other).groups, [])
+
+                copy = root / ("b" + original.suffix)
+                copy.write_bytes(original.read_bytes())
+                result = cross(root, other)
+                self.assertEqual((result.scanned_count, result.compared_count), (2, 1))
+                self.assertEqual(len(result.groups[0].images), 2)
+
     def test_build_groups_preserves_order_after_transitive_merges(self) -> None:
         def feature(name: str, quality: float = 90, size: int = 100) -> ImageFeature:
             return ImageFeature(

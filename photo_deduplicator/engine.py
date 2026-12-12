@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
+import stat
 from collections import defaultdict
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
 from threading import Event
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, NamedTuple, Sequence
 
 import cv2
 import numpy as np
@@ -69,6 +72,25 @@ SENSITIVITIES = {
 
 class ScanCancelled(RuntimeError):
     pass
+
+
+def check_cancelled(cancel: Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise ScanCancelled()
+
+
+class FileStamp(NamedTuple):
+    identity: tuple[int, int] | Path
+    size: int
+    mtime_ns: int
+
+
+def file_stamp(path: Path) -> FileStamp:
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"不是普通文件：{path}")
+    identity = (info.st_dev, info.st_ino) if info.st_ino else path
+    return FileStamp(identity, info.st_size, info.st_mtime_ns)
 
 
 @dataclass
@@ -167,10 +189,13 @@ class VideoFeature:
         return f"{self.bitrate_kbps:.0f} Kbps"
 
 
+MediaFeature = ImageFeature | VideoFeature
+
+
 @dataclass(frozen=True)
 class ImageMatch:
-    first: ImageFeature
-    second: ImageFeature
+    first: MediaFeature
+    second: MediaFeature
     score: float
     kind: str
     detail: str
@@ -178,9 +203,9 @@ class ImageMatch:
 
 @dataclass
 class DuplicateGroup:
-    images: list[ImageFeature]
+    images: list[MediaFeature]
     matches: list[ImageMatch]
-    recommended: ImageFeature
+    recommended: MediaFeature
     recommendation_reasons: list[str]
 
     @property
@@ -205,22 +230,28 @@ class ScanResult:
     errors: list[str]
 
 
-def list_images(folder: Path, recursive: bool = True) -> list[Path]:
-    folder = folder.expanduser().resolve()
-    iterator = folder.rglob("*") if recursive else folder.glob("*")
-    return sorted(
-        (path for path in iterator if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS),
-        key=lambda path: str(path).lower(),
-    )
+def _list_media(folder: Path, recursive: bool, extensions: set[str], cancel: Event | None) -> list[Path]:
+    check_cancelled(cancel)
+    pending = [folder.expanduser().resolve()]
+    paths = []
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                check_cancelled(cancel)
+                if entry.is_dir(follow_symlinks=False):
+                    if recursive and not entry.is_junction():
+                        pending.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in extensions:
+                    paths.append(Path(entry.path))
+    return sorted(paths, key=lambda path: str(path).lower())
 
 
-def list_videos(folder: Path, recursive: bool = True) -> list[Path]:
-    folder = folder.expanduser().resolve()
-    iterator = folder.rglob("*") if recursive else folder.glob("*")
-    return sorted(
-        (path for path in iterator if path.is_file() and path.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS),
-        key=lambda path: str(path).lower(),
-    )
+def list_images(folder: Path, recursive: bool = True, cancel: Event | None = None) -> list[Path]:
+    return _list_media(folder, recursive, SUPPORTED_EXTENSIONS, cancel)
+
+
+def list_videos(folder: Path, recursive: bool = True, cancel: Event | None = None) -> list[Path]:
+    return _list_media(folder, recursive, SUPPORTED_VIDEO_EXTENSIONS, cancel)
 
 
 def _open_rgb(path: Path) -> tuple[Image.Image, str, bool]:
@@ -296,14 +327,10 @@ def _video_format_score(video_format: str) -> float:
     }.get(video_format.upper(), 0.75)
 
 
-def _feature_format(feature: Any) -> str:
-    return str(getattr(feature, "image_format", getattr(feature, "video_format", "")))
-
-
-def _feature_format_score(feature: Any) -> float:
-    if hasattr(feature, "video_format"):
+def _feature_format_score(feature: MediaFeature) -> float:
+    if isinstance(feature, VideoFeature):
         return _video_format_score(feature.video_format)
-    return _format_score(_feature_format(feature))
+    return _format_score(feature.image_format)
 
 
 def _compression_score(gray: np.ndarray) -> float:
@@ -572,7 +599,7 @@ def compare_images(
     return None
 
 
-def _recommend(images: Iterable[ImageFeature]) -> tuple[ImageFeature, list[str]]:
+def _recommend(images: Iterable[MediaFeature]) -> tuple[MediaFeature, list[str]]:
     ordered = sorted(images, key=lambda item: (item.quality_score, item.file_size), reverse=True)
     winner = ordered[0]
     runner_up = ordered[1] if len(ordered) > 1 else None
@@ -597,7 +624,10 @@ def _recommend(images: Iterable[ImageFeature]) -> tuple[ImageFeature, list[str]]
     return winner, reasons[:3]
 
 
-def _build_groups(features: list[ImageFeature], matches: list[ImageMatch]) -> list[DuplicateGroup]:
+def _build_groups(
+    features: Sequence[MediaFeature], matches: list[ImageMatch], cancel: Event | None = None,
+) -> list[DuplicateGroup]:
+    check_cancelled(cancel)
     parent = {str(feature.path): str(feature.path) for feature in features}
 
     def find(value: str) -> str:
@@ -612,21 +642,23 @@ def _build_groups(features: list[ImageFeature], matches: list[ImageMatch]) -> li
             parent[second_root] = first_root
 
     for match in matches:
+        check_cancelled(cancel)
         union(str(match.first.path), str(match.second.path))
 
-    grouped_images: dict[str, list[ImageFeature]] = {}
+    grouped_images: dict[str, list[MediaFeature]] = defaultdict(list)
     for feature in features:
-        root = find(str(feature.path))
-        grouped_images.setdefault(root, []).append(feature)
+        grouped_images[find(str(feature.path))].append(feature)
 
     grouped_matches: dict[str, list[ImageMatch]] = defaultdict(list)
     for match in matches:
+        check_cancelled(cancel)
         # All unions are complete, so either endpoint identifies the final group.
         root = find(str(match.first.path))
         grouped_matches[root].append(match)
 
     groups: list[DuplicateGroup] = []
     for root, images in grouped_images.items():
+        check_cancelled(cancel)
         if len(images) < 2:
             continue
         recommended, reasons = _recommend(images)
@@ -641,24 +673,65 @@ def _build_groups(features: list[ImageFeature], matches: list[ImageMatch]) -> li
     return sorted(groups, key=lambda group: (len(group.images), group.confidence), reverse=True)
 
 
-def _load_many(
-    paths: list[Path], progress: ProgressCallback | None, cancel: Event | None
-) -> tuple[list[ImageFeature], list[str]]:
-    features: list[ImageFeature] = []
+def _load_many[T](
+    paths: Iterable[Path], extract: Callable[[Path], T], stage: str,
+    progress: ProgressCallback | None, cancel: Event | None,
+) -> tuple[list[T], dict[Path, T], list[str]]:
+    # Keep both folder memberships for hard links, but only decode and group a file once.
+    unique: dict[tuple[int, int] | Path, T] = {}
+    by_path: dict[Path, T] = {}
     errors: list[str] = []
-    total = len(paths)
-    for index, path in enumerate(paths, start=1):
-        if cancel is not None and cancel.is_set():
-            raise ScanCancelled()
+    distinct_paths = dict.fromkeys(paths)
+    total = len(distinct_paths)
+    for index, path in enumerate(distinct_paths, start=1):
+        check_cancelled(cancel)
         if progress:
-            progress("读取图片", index - 1, total, path.name)
+            progress(stage, index - 1, total, path.name)
+        check_cancelled(cancel)
         try:
-            features.append(extract_features(path))
+            key = file_stamp(path).identity
+            if key not in unique:
+                unique[key] = extract(path)
+            by_path[path] = unique[key]
+        except ScanCancelled:
+            raise
         except Exception as exc:
             errors.append(f"{path}: {exc}")
         if progress:
-            progress("读取图片", index, total, path.name)
-    return features, errors
+            progress(stage, index, total, path.name)
+    check_cancelled(cancel)
+    return list(unique.values()), by_path, errors
+
+
+def _scan_folders[T: (ImageFeature, VideoFeature)](
+    first_paths: list[Path], second_paths: list[Path], extract: Callable[[Path], T],
+    compare: Callable[[T, T], ImageMatch | None], media: str,
+    progress: ProgressCallback | None, cancel: Event | None,
+) -> ScanResult:
+    features, by_path, errors = _load_many(
+        [*first_paths, *second_paths], extract, f"读取{media}", progress, cancel
+    )
+    first = {by_path[p].path: by_path[p] for p in first_paths if p in by_path}
+    second = {by_path[p].path: by_path[p] for p in second_paths if p in by_path}
+    overlap = first.keys() & second.keys()
+    total = len(first) * len(second) - len(overlap) * (len(overlap) + 1) // 2
+    stage = "视频文件夹交叉比较" if media == "视频" else "文件夹交叉比较"
+    interval = 3 if media == "视频" else 5
+    matches = []
+    compared = 0
+    for left in first.values():
+        for right in second.values():
+            check_cancelled(cancel)
+            # Only pairs within the overlap occur in both directions.
+            if overlap and left.path in overlap and right.path in overlap and left.path >= right.path:
+                continue
+            match = compare(left, right)
+            if match is not None:
+                matches.append(match)
+            compared += 1
+            if progress and (compared % interval == 0 or compared == total):
+                progress(stage, compared, total, f"已发现 {len(matches)} 对")
+    return ScanResult(_build_groups(features, matches, cancel), len(features), compared, errors)
 
 
 def scan_folder(
@@ -669,23 +742,19 @@ def scan_folder(
     progress: ProgressCallback | None = None,
     cancel: Event | None = None,
 ) -> ScanResult:
-    paths = list_images(folder, recursive)
-    features, errors = _load_many(paths, progress, cancel)
+    paths = list_images(folder, recursive, cancel)
+    features, _, errors = _load_many(paths, extract_features, "读取图片", progress, cancel)
     matches: list[ImageMatch] = []
     total_pairs = len(features) * (len(features) - 1) // 2
-    compared = 0
     setting = SENSITIVITIES[sensitivity]
-    for first_index, first in enumerate(features):
-        for second in features[first_index + 1 :]:
-            if cancel is not None and cancel.is_set():
-                raise ScanCancelled()
-            match = compare_images(first, second, setting, detect_crops)
-            if match is not None:
-                matches.append(match)
-            compared += 1
-            if progress and (compared % 5 == 0 or compared == total_pairs):
-                progress("两两比较", compared, total_pairs, f"已发现 {len(matches)} 对")
-    return ScanResult(_build_groups(features, matches), len(features), compared, errors)
+    for compared, (first, second) in enumerate(combinations(features, 2), 1):
+        check_cancelled(cancel)
+        match = compare_images(first, second, setting, detect_crops)
+        if match is not None:
+            matches.append(match)
+        if progress and (compared % 5 == 0 or compared == total_pairs):
+            progress("两两比较", compared, total_pairs, f"已发现 {len(matches)} 对")
+    return ScanResult(_build_groups(features, matches, cancel), len(features), total_pairs, errors)
 
 
 def scan_folders(
@@ -697,60 +766,11 @@ def scan_folders(
     progress: ProgressCallback | None = None,
     cancel: Event | None = None,
 ) -> ScanResult:
-    first_paths = list_images(first_folder, recursive)
-    second_paths = list_images(second_folder, recursive)
-    unique_paths = list(dict.fromkeys([*first_paths, *second_paths]))
-    features, errors = _load_many(unique_paths, progress, cancel)
-    feature_by_path = {str(feature.path): feature for feature in features}
-    first_features = [
-        feature_by_path[str(path.resolve())]
-        for path in first_paths
-        if str(path.resolve()) in feature_by_path
-    ]
-    second_features = [
-        feature_by_path[str(path.resolve())]
-        for path in second_paths
-        if str(path.resolve()) in feature_by_path
-    ]
-
-    matches: list[ImageMatch] = []
     setting = SENSITIVITIES[sensitivity]
-    total_pairs = len(first_features) * len(second_features)
-    processed = 0
-    compared = 0
-    first_path_set = {str(feature.path) for feature in first_features}
-    second_path_set = {str(feature.path) for feature in second_features}
-    seen_pairs: set[tuple[str, str]] | None = (
-        set() if first_path_set.intersection(second_path_set) else None
+    return _scan_folders(
+        list_images(first_folder, recursive, cancel), list_images(second_folder, recursive, cancel),
+        extract_features, lambda a, b: compare_images(a, b, setting, detect_crops), "图片", progress, cancel,
     )
-
-    for first in first_features:
-        for second in second_features:
-            if cancel is not None and cancel.is_set():
-                raise ScanCancelled()
-            processed += 1
-            first_key, second_key = str(first.path), str(second.path)
-            if first_key == second_key:
-                continue
-            if seen_pairs is not None:
-                pair_key = tuple(sorted((first_key, second_key)))
-                if pair_key in seen_pairs:
-                    continue
-                seen_pairs.add(pair_key)
-            match = compare_images(first, second, setting, detect_crops)
-            if match is not None:
-                matches.append(match)
-            compared += 1
-            if progress and (processed % 5 == 0 or processed == total_pairs):
-                progress(
-                    "文件夹交叉比较",
-                    processed,
-                    total_pairs,
-                    f"已发现 {len(matches)} 对",
-                )
-    if progress and total_pairs and processed == total_pairs:
-        progress("文件夹交叉比较", total_pairs, total_pairs, f"已发现 {len(matches)} 对")
-    return ScanResult(_build_groups(features, matches), len(features), compared, errors)
 
 
 def scan_reference(
@@ -763,51 +783,22 @@ def scan_reference(
     cancel: Event | None = None,
 ) -> ScanResult:
     reference = reference.expanduser().resolve()
-    folder_paths = [path for path in list_images(folder, recursive) if path.resolve() != reference]
-    paths = [reference, *folder_paths]
-    features, errors = _load_many(paths, progress, cancel)
-    if not features or features[0].path != reference:
+    paths = [reference, *list_images(folder, recursive, cancel)]
+    features, by_path, errors = _load_many(paths, extract_features, "读取图片", progress, cancel)
+    if reference not in by_path:
         return ScanResult([], len(features), 0, errors or [f"无法读取基准图片：{reference}"])
 
-    reference_feature = features[0]
-    candidates = features[1:]
-    matches: list[ImageMatch] = []
     setting = SENSITIVITIES[sensitivity]
-    total = len(candidates)
-    for index, candidate in enumerate(candidates, start=1):
-        if cancel is not None and cancel.is_set():
-            raise ScanCancelled()
-        match = compare_images(reference_feature, candidate, setting, detect_crops)
+    matches: list[ImageMatch] = []
+    total = len(features) - 1
+    for index, candidate in enumerate(features[1:], start=1):
+        check_cancelled(cancel)
+        match = compare_images(features[0], candidate, setting, detect_crops)
         if match is not None:
             matches.append(match)
         if progress:
             progress("逐张比较", index, total, f"已发现 {len(matches)} 张")
-
-    involved_paths = {str(reference_feature.path)}
-    for match in matches:
-        involved_paths.add(str(match.second.path))
-    involved = [feature for feature in features if str(feature.path) in involved_paths]
-    return ScanResult(_build_groups(involved, matches), len(features), total, errors)
-
-
-def _load_many_videos(
-    paths: list[Path], progress: ProgressCallback | None, cancel: Event | None
-) -> tuple[list[VideoFeature], list[str]]:
-    features: list[VideoFeature] = []
-    errors: list[str] = []
-    total = len(paths)
-    for index, path in enumerate(paths, start=1):
-        if cancel is not None and cancel.is_set():
-            raise ScanCancelled()
-        if progress:
-            progress("读取视频", index - 1, total, path.name)
-        try:
-            features.append(extract_video_features(path))
-        except Exception as exc:
-            errors.append(f"{path}: {exc}")
-        if progress:
-            progress("读取视频", index, total, path.name)
-    return features, errors
+    return ScanResult(_build_groups(features, matches, cancel), len(features), total, errors)
 
 
 def _video_frame_similarity(first: FrameFeature, second: FrameFeature) -> tuple[float, int, float]:
@@ -865,23 +856,19 @@ def scan_video_folder(
     progress: ProgressCallback | None = None,
     cancel: Event | None = None,
 ) -> ScanResult:
-    paths = list_videos(folder, recursive)
-    features, errors = _load_many_videos(paths, progress, cancel)
+    paths = list_videos(folder, recursive, cancel)
+    features, _, errors = _load_many(paths, extract_video_features, "读取视频", progress, cancel)
     matches: list[ImageMatch] = []
     total_pairs = len(features) * (len(features) - 1) // 2
-    compared = 0
     setting = SENSITIVITIES[sensitivity]
-    for first_index, first in enumerate(features):
-        for second in features[first_index + 1 :]:
-            if cancel is not None and cancel.is_set():
-                raise ScanCancelled()
-            match = compare_videos(first, second, setting)
-            if match is not None:
-                matches.append(match)
-            compared += 1
-            if progress and (compared % 3 == 0 or compared == total_pairs):
-                progress("视频两两比较", compared, total_pairs, f"已发现 {len(matches)} 对")
-    return ScanResult(_build_groups(features, matches), len(features), compared, errors)
+    for compared, (first, second) in enumerate(combinations(features, 2), 1):
+        check_cancelled(cancel)
+        match = compare_videos(first, second, setting)
+        if match is not None:
+            matches.append(match)
+        if progress and (compared % 3 == 0 or compared == total_pairs):
+            progress("视频两两比较", compared, total_pairs, f"已发现 {len(matches)} 对")
+    return ScanResult(_build_groups(features, matches, cancel), len(features), total_pairs, errors)
 
 
 def scan_video_folders(
@@ -892,41 +879,11 @@ def scan_video_folders(
     progress: ProgressCallback | None = None,
     cancel: Event | None = None,
 ) -> ScanResult:
-    first_paths = list_videos(first_folder, recursive)
-    second_paths = list_videos(second_folder, recursive)
-    unique_paths = list(dict.fromkeys([*first_paths, *second_paths]))
-    features, errors = _load_many_videos(unique_paths, progress, cancel)
-    feature_by_path = {str(feature.path): feature for feature in features}
-    first_features = [feature_by_path[str(path.resolve())] for path in first_paths if str(path.resolve()) in feature_by_path]
-    second_features = [feature_by_path[str(path.resolve())] for path in second_paths if str(path.resolve()) in feature_by_path]
-    matches: list[ImageMatch] = []
     setting = SENSITIVITIES[sensitivity]
-    total_pairs = len(first_features) * len(second_features)
-    processed = 0
-    compared = 0
-    first_path_set = {str(feature.path) for feature in first_features}
-    second_path_set = {str(feature.path) for feature in second_features}
-    seen_pairs: set[tuple[str, str]] | None = set() if first_path_set.intersection(second_path_set) else None
-    for first in first_features:
-        for second in second_features:
-            if cancel is not None and cancel.is_set():
-                raise ScanCancelled()
-            processed += 1
-            first_key, second_key = str(first.path), str(second.path)
-            if first_key == second_key:
-                continue
-            if seen_pairs is not None:
-                pair_key = tuple(sorted((first_key, second_key)))
-                if pair_key in seen_pairs:
-                    continue
-                seen_pairs.add(pair_key)
-            match = compare_videos(first, second, setting)
-            if match is not None:
-                matches.append(match)
-            compared += 1
-            if progress and (processed % 3 == 0 or processed == total_pairs):
-                progress("视频文件夹交叉比较", processed, total_pairs, f"已发现 {len(matches)} 对")
-    return ScanResult(_build_groups(features, matches), len(features), compared, errors)
+    return _scan_folders(
+        list_videos(first_folder, recursive, cancel), list_videos(second_folder, recursive, cancel),
+        extract_video_features, lambda a, b: compare_videos(a, b, setting), "视频", progress, cancel,
+    )
 
 
 def scan_video_reference(
@@ -938,25 +895,19 @@ def scan_video_reference(
     cancel: Event | None = None,
 ) -> ScanResult:
     reference = reference.expanduser().resolve()
-    folder_paths = [path for path in list_videos(folder, recursive) if path.resolve() != reference]
-    paths = [reference, *folder_paths]
-    features, errors = _load_many_videos(paths, progress, cancel)
-    if not features or features[0].path != reference:
+    paths = [reference, *list_videos(folder, recursive, cancel)]
+    features, by_path, errors = _load_many(paths, extract_video_features, "读取视频", progress, cancel)
+    if reference not in by_path:
         return ScanResult([], len(features), 0, errors or [f"无法读取基准视频：{reference}"])
-    reference_feature = features[0]
+
     setting = SENSITIVITIES[sensitivity]
     matches: list[ImageMatch] = []
     total = len(features) - 1
     for index, candidate in enumerate(features[1:], start=1):
-        if cancel is not None and cancel.is_set():
-            raise ScanCancelled()
-        match = compare_videos(reference_feature, candidate, setting)
+        check_cancelled(cancel)
+        match = compare_videos(features[0], candidate, setting)
         if match is not None:
             matches.append(match)
         if progress:
-            progress("视频逐张比较", index, total, f"已发现 {len(matches)} 张")
-    involved_paths = {str(reference_feature.path)}
-    for match in matches:
-        involved_paths.add(str(match.second.path))
-    involved = [feature for feature in features if str(feature.path) in involved_paths]
-    return ScanResult(_build_groups(involved, matches), len(features), total, errors)
+            progress("视频逐个比较", index, total, f"已发现 {len(matches)} 个")
+    return ScanResult(_build_groups(features, matches, cancel), len(features), total, errors)

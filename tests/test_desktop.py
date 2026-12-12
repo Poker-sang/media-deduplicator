@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import yaml
+from PIL import Image
 
 from photo_deduplicator import engine
 from photo_deduplicator.desktop import DesktopAPI
@@ -63,6 +66,124 @@ class SettingsTests(unittest.TestCase):
 
 
 class BridgeTests(unittest.TestCase):
+    def scan(self, api, settings):
+        self.assertEqual(api.start_scan(settings), {"ok": True})
+        api._worker.join(5)
+        state = api.get_state()
+        self.assertEqual(state["stage"], "扫描完成", state["detail"])
+        return state
+
+    def test_recycle_checks_selected_and_retained_files_before_moving(self):
+        for changed in ("copy.bmp", "keep.bmp"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for name in ("copy.bmp", "keep.bmp"):
+                    Image.new("RGB", (32, 32), "blue").save(root / name)
+                api = DesktopAPI(root / "settings.yml")
+                result = self.scan(api, {"photo_base_folder": str(root)})
+                files = result["groups"][0]["files"]
+                selected = next(f["id"] for f in files if f["name"] == "copy.bmp")
+                # A replacement can have the same size and timestamp as the original.
+                stat = (root / changed).stat()
+                replacement = root / "new.bmp"
+                Image.new("RGB", (32, 32), "red").save(replacement)
+                os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                replacement.replace(root / changed)
+                with patch("photo_deduplicator.desktop.send2trash") as trash:
+                    self.assertIn("error", api.recycle([selected]))
+                    trash.assert_not_called()
+
+    def test_recycle_only_accepts_ids_from_current_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("a.png", "b.png"):
+                Image.new("RGB", (32, 32), "blue").save(root / name)
+            api = DesktopAPI(root / "settings.yml")
+            settings = {**api.get_settings(), "photo_base_folder": str(root)}
+            old_id = self.scan(api, settings)["groups"][0]["files"][0]["id"]
+            first, second = self.scan(api, settings)["groups"][0]["files"]
+            with patch("photo_deduplicator.desktop.send2trash", side_effect=lambda p: Path(p).unlink()) as trash:
+                self.assertIn("error", api.recycle([old_id]))
+                self.assertEqual(api.recycle([first["id"]])["tone"], "success")
+                self.assertIn("error", api.recycle([second["id"]]))
+                self.assertIn("error", api.get_preview(second["id"]))
+                trash.assert_called_once()
+
+    def test_merge_preserves_files_changed_during_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "base"
+            base.mkdir()
+            source = root / "photo.png"
+            Image.new("RGB", (32, 32), "blue").save(source)
+            api = DesktopAPI(root / "settings.yml")
+            settings = {**api.get_settings(), "photo_mode": 1, "photo_base_folder": str(base),
+                        "reference_path": str(source)}
+            self.scan(api, settings)
+
+            def change_source(reader, writer):
+                writer.write(reader.read())
+                source.write_bytes(b"edited")
+
+            with patch("photo_deduplicator.desktop.shutil.copyfileobj", side_effect=change_source):
+                self.assertEqual(api.merge_to_base(settings)["tone"], "error")
+            self.assertEqual(source.read_bytes(), b"edited")
+            self.assertFalse((base / source.name).exists())
+            self.assertIsNone(api.get_state()["merge_settings"])
+
+            Image.new("RGB", (32, 32), "blue").save(source)
+            self.scan(api, settings)
+
+            def replace_target(original, target):
+                replacement = root / "replacement.png"
+                replacement.write_bytes(b"another file")
+                replacement.replace(target)
+
+            with patch("photo_deduplicator.desktop.shutil.copystat", side_effect=replace_target):
+                self.assertEqual(api.merge_to_base(settings)["tone"], "error")
+            self.assertTrue(source.exists())
+            self.assertEqual((base / source.name).read_bytes(), b"another file")
+
+    def test_merge_does_not_turn_hard_links_into_new_copies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "base"
+            base.mkdir()
+            source = root / "source.png"
+            Image.new("RGB", (32, 32), "blue").save(source)
+            linked = base / "linked.png"
+            linked.hardlink_to(source)
+            api = DesktopAPI(root / "settings.yml")
+            settings = {**api.get_settings(), "photo_mode": 1, "photo_base_folder": str(base),
+                        "reference_path": str(source)}
+            result = self.scan(api, settings)
+            self.assertEqual(result["groups"], [])
+            self.assertIsNone(result["merge_settings"])
+            self.assertIn("error", api.merge_to_base(settings))
+            self.assertTrue(source.samefile(linked))
+
+    def test_removing_one_link_does_not_certify_the_remaining_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "base"
+            base.mkdir()
+            source = root / "source.png"
+            image = Image.new("RGB", (32, 32), "blue")
+            image.save(source)
+            image.save(base / "a.png")
+            (base / "b.png").hardlink_to(base / "a.png")
+            api = DesktopAPI(root / "settings.yml")
+            settings = {**api.get_settings(), "photo_mode": 1, "photo_base_folder": str(base),
+                        "reference_path": str(source)}
+            files = self.scan(api, settings)["groups"][0]["files"]
+            selected = next(f["id"] for f in files if Path(f["path"]).parent == base)
+            with patch("photo_deduplicator.desktop.send2trash", side_effect=lambda p: Path(p).unlink()):
+                api.recycle([selected])
+            self.assertEqual(len(list(base.glob("*.png"))), 1)
+            self.assertIsNone(api.get_state()["merge_settings"])
+            self.assertIn("重新扫描", api.get_state()["detail"])
+            self.assertIn("error", api.merge_to_base(settings))
+
     def test_recycle_enables_merge_without_rescan_for_reference_and_folder(self):
         for mode in (1, 2):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
@@ -221,24 +342,32 @@ class BridgeTests(unittest.TestCase):
             settings = api.get_settings()
             settings.update(photo_base_folder=str(base), video_base_folder=str(base),
                             compare_second_folder=str(other), video_second_folder=str(other),
-                            reference_path=str(image), video_reference_path=str(video))
+                            reference_path=str(image), video_reference_path=str(video),
+                            folder_sensitivity="严格", reference_sensitivity="宽松", reference_crop=True,
+                            video_reference_sensitivity="严格", video_compare_sensitivity="宽松",
+                            folder_recursive=False, video_compare_recursive=False)
             names = (("scan_folder", "scan_reference", "scan_folders"), ("scan_video_folder", "scan_video_reference", "scan_video_folders"))
+            sensitivities = (("strict", "loose", "balanced"), ("balanced", "strict", "loose"))
             for media in range(2):
                 for mode in range(3):
                     with self.subTest(media=media, mode=mode):
                         settings.update(media_tab=media, photo_mode=mode, video_mode=mode)
                         with patch.object(engine, names[media][mode], return_value=engine.ScanResult([], 2, 1, [])) as scan:
-                            self.assertEqual(api.start_scan(settings), {"ok": True})
-                            api._worker.join(timeout=5)
-                            self.assertFalse(api._worker.is_alive())
+                            result = self.scan(api, settings)
                             arguments = scan.call_args.kwargs
                             self.assertEqual(arguments["folder" if mode < 2 else "first_folder"], base)
-                            self.assertEqual("detect_crops" in arguments, media == 0)
-                            self.assertEqual(arguments["sensitivity"], "balanced")
+                            if media == 0:
+                                self.assertEqual(arguments["detect_crops"], mode == 1)
+                            else:
+                                self.assertNotIn("detect_crops", arguments)
+                            self.assertEqual(arguments["sensitivity"], sensitivities[media][mode])
+                            self.assertEqual(arguments["recursive"], (media, mode) not in ((0, 0), (1, 2)))
                             if mode == 1:
                                 self.assertEqual(arguments["reference"], image if media == 0 else video)
-                            self.assertFalse(api.get_state()["scanning"])
-                            self.assertEqual(api.get_state()["scanned"], 2)
+                            elif mode == 2:
+                                self.assertEqual(arguments["second_folder"], other)
+                            self.assertFalse(result["scanning"])
+                            self.assertEqual(result["scanned"], 2)
 
     def test_real_results_preview_and_recycle_validation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -290,19 +419,29 @@ class BridgeTests(unittest.TestCase):
     def test_cancel_does_not_publish_partial_results(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            for name in ("a.png", "b.png"):
+                Image.new("RGB", (32, 32), "blue").save(root / name)
+            completed = engine.scan_folder(root)
             api = DesktopAPI(root / "settings.yml")
             settings = {**api.get_settings(), "photo_base_folder": str(root)}
+            started = Event()
+
             def wait_for_cancel(**arguments):
-                arguments["cancel"].wait(timeout=5)
-                raise engine.ScanCancelled()
+                started.set()
+                self.assertTrue(arguments["cancel"].wait(timeout=5))
+                return completed
+
             with patch.object(engine, "scan_folder", side_effect=wait_for_cancel):
-                api.start_scan(settings)
+                self.assertEqual(api.start_scan(settings), {"ok": True})
+                self.assertTrue(started.wait(timeout=5))
                 api.cancel_scan()
                 api._worker.join(timeout=5)
                 result = api.get_state()
                 self.assertFalse(result["scanning"])
+                self.assertFalse(result["cancelling"])
                 self.assertEqual(result["stage"], "扫描已停止")
                 self.assertEqual(result["groups"], [])
+                self.assertEqual(result["folder_counts"], [])
 
 
 if __name__ == "__main__":
