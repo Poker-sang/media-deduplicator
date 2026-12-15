@@ -59,3 +59,11 @@ tests/                        自动化测试
 ```
 
 `.gitignore` 基于 [Toptal gitignore](https://www.toptal.com/developers/gitignore/) 的 Python、Node、Windows 和 Visual Studio Code 模板生成，并补充了项目设置、虚拟环境与前端编译产物规则。
+
+## 许可证
+
+Copyright (c) 2026 Poker-sang
+
+本项目的原创代码采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限第 3 版，`GPL-3.0-only`）。
+
+第三方组件各自遵循其原有许可证。
